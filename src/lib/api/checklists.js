@@ -42,6 +42,7 @@ export const checklistsApi = {
     results: (id) => client.get(`/checklists/instances/${id}/results/`).then(r => r.data),
     addResult: (id, payload) => client.post(`/checklists/instances/${id}/results/`, payload).then(r => r.data),
     submit: (id) => client.post(`/checklists/instances/${id}/submit/`).then(r => r.data),
+    complete: (id) => client.post(`/checklists/instances/${id}/complete/`).then(r => r.data),
   },
 
   /** Checklist Item Results */

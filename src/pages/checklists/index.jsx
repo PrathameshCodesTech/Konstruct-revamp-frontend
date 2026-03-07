@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, Fragment } from 'react'
 import { checklistsApi } from '../../lib/api/checklists'
 import { workflowsApi } from '../../lib/api/workflows'
 import { authApi } from '../../lib/api/auth'
@@ -17,8 +17,21 @@ const TD = ({ children, mono }) => <td style={{ padding: '12px 16px', borderBott
 
 const LEVEL_CHOICES = ['tower', 'floor', 'zone', 'unit', 'room']
 const FIELD_TYPES = ['boolean', 'text', 'number', 'choice']
-const MOVEMENT_DIRS = ['parent', 'grandparent', 'next_sibling', 'parent_next_sibling', 'custom_node']
+const MOVEMENT_DIRS = ['none', 'parent', 'grandparent', 'next_sibling', 'parent_next_sibling', 'custom_node']
+const MOVEMENT_LABELS = {
+  none: 'Stay at same node (stage only)',
+  parent: 'Move to parent node',
+  grandparent: 'Move to grandparent node',
+  next_sibling: 'Move to next sibling node',
+  parent_next_sibling: "Move to parent's next sibling",
+  custom_node: 'Move to specific configured node',
+}
 const DEST_ACTIONS = ['same_checklist', 'new_checklist', 'complete']
+const CTX_PROGRESSIONS = [
+  { value: 'none',          label: 'Stay at same stage' },
+  { value: 'next_sibling',  label: 'Advance to next sibling stage (auto)' },
+  { value: 'specific_node', label: 'Jump to a specific context node' },
+]
 const INST_STATUSES = { in_progress: '#3b82f6', submitted: '#f59e0b', completed: '#22c55e', archived: '#6b7280' }
 
 const Pill = ({ v, color }) => <span style={{ padding: '2px 10px', borderRadius: 'var(--radius)', background: color ?? INST_STATUSES[v] ?? 'var(--muted)', color: color ? 'var(--primary-foreground)' : '#fff', fontFamily: 'var(--font-mono)', fontSize: '10px', fontWeight: '700', textTransform: 'uppercase' }}>{v?.replace('_', ' ')}</span>
@@ -307,8 +320,159 @@ function ItemForm({ item, onSave, onClose, loading }) {
   )
 }
 
+// ─── Logical Node Tree Picker ──────────────────────────────────────────────
+function NodeTreePicker({ nodes, nodeTypes, selected, onSelect }) {
+  const typeById = Object.fromEntries(nodeTypes.map(t => [t.id, t]))
+
+  // Build children map; exclude physical-hierarchy nodes (descendants of physical_root)
+  const physicalRootIds = new Set(
+    nodes.filter(n => typeById[n.node_type]?.is_physical_root).map(n => n.id)
+  )
+  // Collect all physical-descendant IDs recursively
+  const physicalIds = new Set(physicalRootIds)
+  let changed = true
+  while (changed) {
+    changed = false
+    nodes.forEach(n => {
+      if (!physicalIds.has(n.id) && n.parent != null && physicalIds.has(n.parent)) {
+        physicalIds.add(n.id); changed = true
+      }
+    })
+  }
+
+  const logicalNodes = nodes.filter(n => !physicalIds.has(n.id))
+  const childrenOf = {}
+  logicalNodes.forEach(n => {
+    const key = n.parent ?? 'root'
+    if (!childrenOf[key]) childrenOf[key] = []
+    childrenOf[key].push(n)
+  })
+
+  function TreeRow({ node, depth }) {
+    const nodeType = typeById[node.node_type]
+    const isCtx = nodeType?.is_checklist_context
+    const isSelected = +selected === node.id
+    const children = childrenOf[node.id] ?? []
+
+    return (
+      <>
+        <div
+          onClick={() => onSelect(node.id)}
+          style={{
+            paddingLeft: 8 + depth * 18,
+            paddingTop: 5, paddingBottom: 5, paddingRight: 8,
+            display: 'flex', alignItems: 'center', gap: 8,
+            cursor: 'pointer',
+            background: isSelected ? 'var(--primary)' : 'transparent',
+            borderRadius: 4,
+            marginBottom: 1,
+          }}
+        >
+          <span style={{
+            fontFamily: 'var(--font-mono)', fontSize: '9px', textTransform: 'uppercase',
+            color: isSelected ? 'var(--primary-foreground)' : 'var(--muted-foreground)',
+            minWidth: 70, flexShrink: 0,
+          }}>{nodeType?.name}</span>
+          <span style={{
+            fontFamily: 'var(--font-sans)', fontSize: '12px',
+            fontWeight: isCtx ? '700' : '400',
+            color: isSelected ? 'var(--primary-foreground)' : 'var(--foreground)',
+          }}>{node.name}</span>
+          {isCtx && !isSelected && (
+            <span style={{ fontFamily: 'var(--font-mono)', fontSize: '9px', color: 'var(--primary)', textTransform: 'uppercase', marginLeft: 'auto' }}>● stage</span>
+          )}
+          {isSelected && (
+            <span style={{ fontFamily: 'var(--font-mono)', fontSize: '9px', color: 'var(--primary-foreground)', marginLeft: 'auto' }}>✓ selected</span>
+          )}
+        </div>
+        {children.map(c => <TreeRow key={c.id} node={c} depth={depth + 1} />)}
+      </>
+    )
+  }
+
+  const roots = childrenOf['root'] ?? []
+  const selectedNode = logicalNodes.find(n => n.id === +selected)
+
+  return (
+    <div>
+      <div style={{ fontSize: '11px', fontFamily: 'var(--font-mono)', color: 'var(--muted-foreground)', marginBottom: 6 }}>
+        Click any node to select it as target. <span style={{ color: 'var(--primary)' }}>● stage</span> = checklist context (Work Stage).
+      </div>
+      <div style={{
+        maxHeight: 220, overflowY: 'auto',
+        border: '1.5px solid var(--border)', borderRadius: 'var(--radius)',
+        padding: '6px', background: 'var(--card)',
+      }}>
+        {roots.length ? roots.map(n => <TreeRow key={n.id} node={n} depth={0} />) : (
+          <div style={{ padding: 16, textAlign: 'center', fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--muted-foreground)' }}>No logical nodes</div>
+        )}
+      </div>
+      {selected && selectedNode && (
+        <div style={{ marginTop: 6, padding: '5px 10px', background: 'var(--muted)', borderRadius: 'var(--radius)', fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--foreground)' }}>
+          Selected: <strong>{selectedNode.name}</strong>
+          <button onClick={() => onSelect('')} style={{ marginLeft: 12, background: 'transparent', border: 'none', color: 'var(--muted-foreground)', cursor: 'pointer', fontSize: '12px' }}>✕ clear</button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ─── Stage Pipeline Helpers ────────────────────────────────────────────────
+function getContextSiblings(contextNodes, contextNodeId) {
+  if (!contextNodeId || !contextNodes.length) return []
+  const node = contextNodes.find(n => n.id === +contextNodeId)
+  if (!node) return []
+  return contextNodes
+    .filter(n => n.parent === node.parent)
+    .sort((a, b) => a.name.localeCompare(b.name))
+}
+
+function StagePipeline({ stages, currentId, label }) {
+  if (!stages || stages.length < 2) return null
+  const currentIdx = stages.findIndex(s => s.id === +currentId)
+  return (
+    <div>
+      {label && <div style={{ fontFamily: 'var(--font-mono)', fontSize: '9px', color: 'var(--muted-foreground)', textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: 6 }}>{label}</div>}
+      <div style={{ display: 'flex', alignItems: 'center', overflowX: 'auto', padding: '4px 2px', flexWrap: 'nowrap', gap: 0 }}>
+        {stages.map((stage, idx) => {
+          const isCurrent = idx === currentIdx
+          const isPast    = currentIdx >= 0 && idx < currentIdx
+          return (
+            <Fragment key={stage.id}>
+              {idx > 0 && (
+                <div style={{ width: 20, height: 2, flexShrink: 0, background: isPast ? '#22c55e' : isCurrent ? 'var(--primary)' : 'var(--border)' }} />
+              )}
+              <div style={{
+                padding: '3px 9px', borderRadius: 'var(--radius)', flexShrink: 0,
+                border: `1.5px solid ${isCurrent ? 'var(--primary)' : isPast ? '#22c55e' : 'var(--border)'}`,
+                background: isCurrent ? 'var(--primary)' : isPast ? '#22c55e18' : 'var(--muted)',
+                fontFamily: 'var(--font-mono)', fontSize: '9px', fontWeight: isCurrent ? '700' : '400',
+                color: isCurrent ? 'var(--primary-foreground)' : isPast ? '#22c55e' : 'var(--muted-foreground)',
+                textTransform: 'uppercase', whiteSpace: 'nowrap',
+              }}>
+                {isPast && '✓ '}{stage.name}
+              </div>
+            </Fragment>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
 // ─── Movement Rule Form ────────────────────────────────────────────────────
-function MovementRuleForm({ initial, templates, nodes, permissions, onSave, onClose, loading }) {
+function MovementRuleForm({ initial, templates, nodes, nodeTypes, permissions, onSave, onClose, loading }) {
+  // Derive context nodes and stage groups for pipeline preview
+  const ctxNodes = nodes.filter(n => nodeTypes.find(t => t.id === n.node_type)?.is_checklist_context)
+  const stageGroups = Object.values(
+    ctxNodes.reduce((acc, n) => {
+      const key = n.parent ?? 'root'
+      if (!acc[key]) acc[key] = []
+      acc[key].push(n)
+      return acc
+    }, {})
+  ).map(g => g.sort((a, b) => a.name.localeCompare(b.name))).filter(g => g.length > 1)
+
   const [form, setForm] = useState({
     checklist_template: initial?.checklist_template ?? '',
     current_level: initial?.current_level ?? 'unit',
@@ -316,6 +480,8 @@ function MovementRuleForm({ initial, templates, nodes, permissions, onSave, onCl
     target_node: initial?.target_node ?? '',
     action_at_destination: initial?.action_at_destination ?? 'same_checklist',
     new_checklist_template: initial?.new_checklist_template ?? '',
+    context_progression: initial?.context_progression ?? 'none',
+    target_context_node: initial?.target_context_node ?? '',
     requires_approval: initial?.requires_approval ?? false,
     approval_permission: initial?.approval_permission ?? '',
   })
@@ -325,6 +491,7 @@ function MovementRuleForm({ initial, templates, nodes, permissions, onSave, onCl
   const handleSave = () => {
     const e = {}
     if (!form.checklist_template) e.checklist_template = 'Required'
+    if (form.context_progression === 'specific_node' && !form.target_context_node) e.target_context_node = 'Select a target context node'
     setErrs(e); if (Object.keys(e).length) return
     onSave({
       checklist_template: +form.checklist_template,
@@ -333,6 +500,8 @@ function MovementRuleForm({ initial, templates, nodes, permissions, onSave, onCl
       target_node: form.target_node ? +form.target_node : null,
       action_at_destination: form.action_at_destination,
       new_checklist_template: form.new_checklist_template ? +form.new_checklist_template : null,
+      context_progression: form.context_progression,
+      target_context_node: form.context_progression === 'specific_node' && form.target_context_node ? +form.target_context_node : null,
       requires_approval: form.requires_approval,
       approval_permission: form.approval_permission ? +form.approval_permission : null,
     })
@@ -346,40 +515,94 @@ function MovementRuleForm({ initial, templates, nodes, permissions, onSave, onCl
           {templates.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
         </select>
       </Field>
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-        <Field label="Current Level">
-          <select style={selectSt()} value={form.current_level} onChange={e => set('current_level', e.target.value)}>
-            {LEVEL_CHOICES.map(l => <option key={l} value={l}>{l.charAt(0).toUpperCase() + l.slice(1)}</option>)}
-          </select>
-        </Field>
-        <Field label="Movement Direction">
-          <select style={selectSt()} value={form.movement_direction} onChange={e => set('movement_direction', e.target.value)}>
-            {MOVEMENT_DIRS.map(d => <option key={d} value={d}>{d.replace(/_/g, ' ')}</option>)}
-          </select>
-        </Field>
+
+      {/* ── Physical Movement ── */}
+      <div style={{ marginTop: 4, marginBottom: 2, fontFamily: 'var(--font-mono)', fontSize: '10px', fontWeight: '700', color: 'var(--muted-foreground)', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+        Physical Movement
       </div>
-      {form.movement_direction === 'custom_node' && (
-        <Field label="Target Node">
-          <select style={selectSt()} value={form.target_node} onChange={e => set('target_node', e.target.value)}>
-            <option value="">— select node —</option>
-            {nodes.map(n => <option key={n.id} value={n.id}>{n.name}</option>)}
+      <div style={{ padding: '12px', border: '1.5px solid var(--border)', borderRadius: 'var(--radius)', background: 'var(--muted)' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+          <Field label="Current Level">
+            <select style={selectSt()} value={form.current_level} onChange={e => set('current_level', e.target.value)}>
+              {LEVEL_CHOICES.map(l => <option key={l} value={l}>{l.charAt(0).toUpperCase() + l.slice(1)}</option>)}
+            </select>
+          </Field>
+          <Field label="Movement Direction">
+            <select style={selectSt()} value={form.movement_direction} onChange={e => set('movement_direction', e.target.value)}>
+              {MOVEMENT_DIRS.map(d => <option key={d} value={d}>{MOVEMENT_LABELS[d]}</option>)}
+            </select>
+          </Field>
+        </div>
+        {form.movement_direction === 'none' && (
+          <div style={{ padding: '8px 12px', background: 'var(--card)', borderRadius: 'var(--radius)', border: '1px solid var(--border)', fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--muted-foreground)' }}>
+            No physical movement — the checklist stays at the <strong>same node</strong>. Only the Work Stage will change via Stage Progression below.
+          </div>
+        )}
+        {form.movement_direction === 'custom_node' && (
+          <Field label="Target Physical Node">
+            <select style={selectSt()} value={form.target_node} onChange={e => set('target_node', e.target.value)}>
+              <option value="">— select node —</option>
+              {nodes.map(n => <option key={n.id} value={n.id}>{n.name}</option>)}
+            </select>
+          </Field>
+        )}
+        <Field label="Action at Destination">
+          <select style={selectSt()} value={form.action_at_destination} onChange={e => set('action_at_destination', e.target.value)}>
+            {DEST_ACTIONS.map(a => <option key={a} value={a}>{a.replace(/_/g, ' ')}</option>)}
           </select>
         </Field>
-      )}
-      <Field label="Action at Destination">
-        <select style={selectSt()} value={form.action_at_destination} onChange={e => set('action_at_destination', e.target.value)}>
-          {DEST_ACTIONS.map(a => <option key={a} value={a}>{a.replace(/_/g, ' ')}</option>)}
-        </select>
-      </Field>
-      {form.action_at_destination === 'new_checklist' && (
-        <Field label="New Checklist Template">
-          <select style={selectSt()} value={form.new_checklist_template} onChange={e => set('new_checklist_template', e.target.value)}>
-            <option value="">— select template —</option>
-            {templates.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+        {form.action_at_destination === 'new_checklist' && (
+          <Field label="New Checklist Template">
+            <select style={selectSt()} value={form.new_checklist_template} onChange={e => set('new_checklist_template', e.target.value)}>
+              <option value="">— select template —</option>
+              {templates.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+            </select>
+          </Field>
+        )}
+      </div>
+
+      {/* ── Stage Progression ── */}
+      <div style={{ marginTop: 12, marginBottom: 2, fontFamily: 'var(--font-mono)', fontSize: '10px', fontWeight: '700', color: 'var(--muted-foreground)', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+        Stage Progression (Work Stage / Context)
+      </div>
+      <div style={{ padding: '12px', border: '1.5px solid var(--border)', borderRadius: 'var(--radius)', background: 'var(--muted)' }}>
+        <Field label="Context Progression">
+          <select style={selectSt()} value={form.context_progression} onChange={e => set('context_progression', e.target.value)}>
+            {CTX_PROGRESSIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
           </select>
         </Field>
-      )}
-      <div style={{ display: 'flex', gap: 24, marginBottom: 8 }}>
+        {form.context_progression === 'next_sibling' && (
+          <>
+            <div style={{ padding: '8px 12px', background: 'var(--card)', borderRadius: 'var(--radius)', border: '1px solid var(--border)', fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--muted-foreground)' }}>
+              Auto-advances to the next sibling stage. Order is determined by the logical tree.
+            </div>
+            {stageGroups.length > 0 && (
+              <div style={{ marginTop: 10, padding: '10px 12px', background: 'var(--card)', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
+                <div style={{ fontFamily: 'var(--font-mono)', fontSize: '9px', color: 'var(--muted-foreground)', textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: 8 }}>Stage Pipeline Preview</div>
+                {stageGroups.map((stages, i) => <StagePipeline key={i} stages={stages} currentId={null} />)}
+              </div>
+            )}
+            {stageGroups.length === 0 && (
+              <div style={{ padding: '8px 12px', background: 'var(--card)', borderRadius: 'var(--radius)', border: '1px dashed var(--border)', fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#f59e0b' }}>
+                No Work Stage nodes found. Create checklist-context nodes in the Project Tree first.
+              </div>
+            )}
+          </>
+        )}
+        {form.context_progression === 'specific_node' && (
+          <Field label="Target Context Node" error={errs.target_context_node}>
+            <NodeTreePicker
+              nodes={nodes}
+              nodeTypes={nodeTypes}
+              selected={form.target_context_node}
+              onSelect={v => set('target_context_node', v)}
+            />
+          </Field>
+        )}
+      </div>
+
+      {/* ── Approval ── */}
+      <div style={{ display: 'flex', gap: 24, marginTop: 8, marginBottom: 8 }}>
         <Checkbox label="Requires Approval" checked={form.requires_approval} onChange={v => set('requires_approval', v)} />
       </div>
       {form.requires_approval && (
@@ -395,10 +618,45 @@ function MovementRuleForm({ initial, templates, nodes, permissions, onSave, onCl
 }
 
 // ─── Instance Creation Form ────────────────────────────────────────────────
-function InstanceForm({ templates, contextNodes, towers, floors, zones, units, rooms, onSave, onClose, loading }) {
+const BOUNDARY_ORDER = ['tower', 'floor', 'zone', 'unit', 'room']
+
+function InstanceForm({ templates, contextNodes, stageMappings, towers, floors, zones, units, rooms, movementRules, onSave, onClose, loading }) {
   const [form, setForm] = useState({ template: '', context_node: '', tower: '', floor: '', zone: '', unit: '', room: '' })
   const [errs, setErrs] = useState({})
-  const set = (k, v) => { setForm(f => ({ ...f, [k]: v })); setErrs(e => ({ ...e, [k]: '' })) }
+
+  // When context_node changes: reset physical location and filter towers
+  const handleContextChange = (ctxId) => {
+    setForm(f => ({ ...f, context_node: ctxId, tower: '', floor: '', zone: '', unit: '', room: '' }))
+    setErrs(e => ({ ...e, context_node: '' }))
+  }
+
+  // When tower changes: reset sub-levels
+  const handleTowerChange = (towerId) => {
+    setForm(f => ({ ...f, tower: towerId, floor: '', zone: '', unit: '', room: '' }))
+    setErrs(e => ({ ...e, tower: '' }))
+  }
+
+  // Towers filtered by stage mapping when a context_node is selected
+  const activeMappings = form.context_node
+    ? stageMappings.filter(m => m.context_node === +form.context_node && m.is_active)
+    : null
+  const mappedTowerNodeIds = activeMappings ? new Set(activeMappings.map(m => m.physical_node)) : null
+  const availableTowers = mappedTowerNodeIds
+    ? towers.filter(t => mappedTowerNodeIds.has(t.node))
+    : towers
+
+  // Boundary: find the mapping for the selected (context, tower) pair
+  const selectedTowerNode = form.tower ? towers.find(t => t.id === +form.tower)?.node : null
+  const activeMapping = activeMappings && selectedTowerNode
+    ? activeMappings.find(m => m.physical_node === selectedTowerNode)
+    : null
+  const boundary      = activeMapping?.boundary_level ?? 'room'
+  const boundaryIdx   = BOUNDARY_ORDER.indexOf(boundary)
+
+  const showFloor = boundaryIdx >= 1
+  const showZone  = boundaryIdx >= 2
+  const showUnit  = boundaryIdx >= 3
+  const showRoom  = boundaryIdx >= 4
 
   const filteredFloors = floors.filter(f => f.tower === +form.tower)
   const filteredZones  = zones.filter(z => z.floor === +form.floor)
@@ -406,15 +664,15 @@ function InstanceForm({ templates, contextNodes, towers, floors, zones, units, r
   const filteredRooms  = rooms.filter(r => r.unit === +form.unit)
 
   const getNodeId = () => {
-    if (form.room)  return rooms.find(r => r.id === +form.room)?.node
-    if (form.unit)  return units.find(u => u.id === +form.unit)?.node
-    if (form.zone)  return zones.find(z => z.id === +form.zone)?.node
-    if (form.floor) return floors.find(f => f.id === +form.floor)?.node
+    if (showRoom  && form.room)  return rooms.find(r => r.id === +form.room)?.node
+    if (showUnit  && form.unit)  return units.find(u => u.id === +form.unit)?.node
+    if (showZone  && form.zone)  return zones.find(z => z.id === +form.zone)?.node
+    if (showFloor && form.floor) return floors.find(f => f.id === +form.floor)?.node
     if (form.tower) return towers.find(t => t.id === +form.tower)?.node
     return null
   }
 
-  const selectedLevel = form.room ? 'Room' : form.unit ? 'Unit' : form.zone ? 'Zone' : form.floor ? 'Floor' : form.tower ? 'Tower' : null
+  const selectedLevel = (showRoom && form.room) ? 'Room' : (showUnit && form.unit) ? 'Unit' : (showZone && form.zone) ? 'Zone' : (showFloor && form.floor) ? 'Floor' : form.tower ? 'Tower' : null
 
   const handleSave = () => {
     const e = {}
@@ -430,60 +688,100 @@ function InstanceForm({ templates, contextNodes, towers, floors, zones, units, r
   return (
     <FormModal title="New Checklist Instance" subtitle="Assign a checklist to a physical location" onClose={onClose} onSubmit={handleSave} loading={loading}>
       <Field label="Checklist Template" error={errs.template}>
-        <select style={selectSt(errs.template)} value={form.template} onChange={e => set('template', e.target.value)}>
+        <select style={selectSt(errs.template)} value={form.template} onChange={e => { setForm(f => ({ ...f, template: e.target.value })); setErrs(e2 => ({ ...e2, template: '' })) }}>
           <option value="">— select template —</option>
           {templates.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
         </select>
       </Field>
       <Field label="Work Stage (Context)">
-        <select style={selectSt()} value={form.context_node} onChange={e => set('context_node', e.target.value)}>
+        <select style={selectSt()} value={form.context_node} onChange={e => handleContextChange(e.target.value)}>
           <option value="">— none —</option>
           {contextNodes.map(n => <option key={n.id} value={n.id}>{n.name}</option>)}
         </select>
       </Field>
+
+      {/* Stage Progression Pipeline Preview */}
+      {(() => {
+        if (!form.context_node) return null
+        const pipeline = getContextSiblings(contextNodes, +form.context_node)
+        if (pipeline.length < 2) return null
+        const templateRule = form.template
+          ? movementRules?.find(r => r.checklist_template === +form.template && r.context_progression !== 'none')
+          : null
+        return (
+          <div style={{ padding: '10px 12px', background: 'var(--muted)', border: '1px solid var(--border)', borderRadius: 'var(--radius)' }}>
+            <StagePipeline stages={pipeline} currentId={+form.context_node} label={templateRule ? 'Stage Progression Pipeline' : 'Available Stages'} />
+            {templateRule && (
+              <div style={{ marginTop: 6, fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--primary)' }}>
+                Movement rule active — checklist will auto-progress through stages at the same physical node.
+              </div>
+            )}
+          </div>
+        )
+      })()}
+
       <div style={{ borderTop: '1px solid var(--border)', paddingTop: 14, marginTop: 4 }}>
-        <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--muted-foreground)', textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: 12 }}>Physical Location</div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+          <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--muted-foreground)', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Physical Location</div>
+          {activeMapping && (
+            <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--primary)', background: 'var(--muted)', padding: '2px 8px', borderRadius: 'var(--radius)' }}>
+              boundary: <strong>{boundary}</strong>
+            </div>
+          )}
+        </div>
+
         <Field label="Tower" error={errs.tower}>
-          <select style={selectSt(errs.tower)} value={form.tower} onChange={e => setForm(f => ({ ...f, tower: e.target.value, floor: '', zone: '', unit: '', room: '' }))}>
+          <select style={selectSt(errs.tower)} value={form.tower} onChange={e => handleTowerChange(e.target.value)}>
             <option value="">— select tower —</option>
-            {towers.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+            {availableTowers.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
           </select>
         </Field>
-        {form.tower && filteredFloors.length > 0 && (
-          <Field label="Floor (optional)">
+
+        {showFloor && form.tower && filteredFloors.length > 0 && (
+          <Field label={`Floor${boundaryIdx > 1 ? ' (optional)' : ''}`}>
             <select style={selectSt()} value={form.floor} onChange={e => setForm(f => ({ ...f, floor: e.target.value, zone: '', unit: '', room: '' }))}>
               <option value="">— tower level —</option>
               {filteredFloors.map(f => <option key={f.id} value={f.id}>Floor {f.floor_number}</option>)}
             </select>
           </Field>
         )}
-        {form.floor && filteredZones.length > 0 && (
-          <Field label="Zone (optional)">
+
+        {showZone && form.floor && filteredZones.length > 0 && (
+          <Field label={`Zone${boundaryIdx > 2 ? ' (optional)' : ''}`}>
             <select style={selectSt()} value={form.zone} onChange={e => setForm(f => ({ ...f, zone: e.target.value, unit: '', room: '' }))}>
               <option value="">— floor level —</option>
               {filteredZones.map(z => <option key={z.id} value={z.id}>{z.label}</option>)}
             </select>
           </Field>
         )}
-        {form.zone && filteredUnits.length > 0 && (
-          <Field label="Unit (optional)">
+
+        {showUnit && form.zone && filteredUnits.length > 0 && (
+          <Field label={`Unit${boundaryIdx > 3 ? ' (optional)' : ''}`}>
             <select style={selectSt()} value={form.unit} onChange={e => setForm(f => ({ ...f, unit: e.target.value, room: '' }))}>
               <option value="">— zone level —</option>
               {filteredUnits.map(u => <option key={u.id} value={u.id}>{u.unit_number}</option>)}
             </select>
           </Field>
         )}
-        {form.unit && filteredRooms.length > 0 && (
+
+        {showRoom && form.unit && filteredRooms.length > 0 && (
           <Field label="Room (optional)">
-            <select style={selectSt()} value={form.room} onChange={e => set('room', e.target.value)}>
+            <select style={selectSt()} value={form.room} onChange={e => setForm(f => ({ ...f, room: e.target.value }))}>
               <option value="">— unit level —</option>
               {filteredRooms.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
             </select>
           </Field>
         )}
+
         {selectedLevel && (
-          <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--accent)', marginTop: 6 }}>
+          <div style={{ fontFamily: 'var(--font-mono)', fontSize: '10px', color: 'var(--primary)', marginTop: 6 }}>
             Assigning at: <strong>{selectedLevel}</strong> level
+          </div>
+        )}
+
+        {form.context_node && availableTowers.length === 0 && (
+          <div style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: '#f59e0b', padding: '8px 10px', background: 'var(--muted)', borderRadius: 'var(--radius)', marginTop: 8 }}>
+            No towers are mapped to this Work Stage. Configure a Stage Physical Mapping first.
           </div>
         )}
       </div>
@@ -492,7 +790,7 @@ function InstanceForm({ templates, contextNodes, towers, floors, zones, units, r
 }
 
 // ─── Results Modal ─────────────────────────────────────────────────────────
-function ResultsModal({ instance, tmplMap, nodeMap, onClose }) {
+function ResultsModal({ instance, tmplMap, nodeMap, contextNodes, onClose }) {
   const { toast } = useToast()
   const [sections, setSections] = useState([])
   const [items, setItems] = useState({})
@@ -573,6 +871,16 @@ function ResultsModal({ instance, tmplMap, nodeMap, onClose }) {
             </div>
             <button onClick={onClose} style={{ background: 'transparent', border: 'none', fontSize: '22px', cursor: 'pointer', color: 'var(--muted-foreground)' }}>×</button>
           </div>
+          {/* Stage Progression Pipeline */}
+          {instance.context_node && contextNodes?.length > 0 && (() => {
+            const pipeline = getContextSiblings(contextNodes, instance.context_node)
+            if (pipeline.length < 2) return null
+            return (
+              <div style={{ marginTop: 12, padding: '10px 12px', background: 'var(--muted)', borderRadius: 'var(--radius)' }}>
+                <StagePipeline stages={pipeline} currentId={instance.context_node} label="Stage Progression" />
+              </div>
+            )
+          })()}
           {total > 0 && (
             <div style={{ marginTop: 12, background: 'var(--muted)', borderRadius: 4, height: 6, overflow: 'hidden' }}>
               <div style={{ height: '100%', background: 'var(--primary)', width: `${(done / total) * 100}%`, transition: 'width 0.3s ease' }} />
@@ -676,16 +984,18 @@ export default function ChecklistsPage() {
   const [units, setUnits] = useState([])
   const [rooms, setRooms] = useState([])
   const [contextNodes, setContextNodes] = useState([])
+  const [stageMappings, setStageMappings] = useState([])
   const [instanceModal, setInstanceModal] = useState(false)
   const [resultsModal, setResultsModal] = useState(null)
 
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const [tD, iD, mrD, ntD, nD, wD, pD, twD, flD, znD, unD, rmD] = await Promise.all([
+      const [tD, iD, mrD, ntD, nD, wD, pD, twD, flD, znD, unD, rmD, smD] = await Promise.all([
         checklistsApi.templates.list(), checklistsApi.instances.list(), checklistsApi.movementRules.list(),
         coreApi.nodeTypes.list(), coreApi.nodes.list(), workflowsApi.templates.list(), authApi.permissions.list(),
         coreApi.towers.list(), coreApi.floors.list(), coreApi.zones.list(), coreApi.units.list(), coreApi.rooms.list(),
+        coreApi.stageMappings.list(),
       ])
       const ntArr = Array.isArray(ntD) ? ntD : ntD.results ?? []
       const nArr  = Array.isArray(nD)  ? nD  : nD.results  ?? []
@@ -703,6 +1013,7 @@ export default function ChecklistsPage() {
       setUnits(Array.isArray(unD) ? unD : unD.results ?? [])
       setRooms(Array.isArray(rmD) ? rmD : rmD.results ?? [])
       setContextNodes(nArr.filter(n => typeById[n.node_type]?.is_checklist_context))
+      setStageMappings(Array.isArray(smD) ? smD : smD.results ?? [])
     } catch { toast.error('Failed to load checklists') }
     finally { setLoading(false) }
   }, [toast])
@@ -749,6 +1060,17 @@ export default function ChecklistsPage() {
       toast.success('Checklist submitted')
       load()
     } catch (e) { toast.error(e.response?.data?.detail ?? 'Failed to submit') }
+  }
+
+  const handleCompleteInstance = async (inst) => {
+    try {
+      const res = await checklistsApi.instances.complete(inst.id)
+      const nextStage = res.next_instance?.context_node
+        ? (ctxNodeMap[res.next_instance.context_node] ?? 'next stage')
+        : null
+      toast.success(nextStage ? `Completed! New instance created for "${nextStage}"` : 'Checklist completed')
+      load()
+    } catch (e) { toast.error(e.response?.data?.detail ?? 'Failed to complete') }
   }
 
   const handleDelete = async () => {
@@ -823,6 +1145,7 @@ export default function ChecklistsPage() {
                           <div style={{ display: 'flex', gap: 6 }}>
                             <Btn onClick={() => setResultsModal(inst)} color="var(--primary)">Results</Btn>
                             {inst.status === 'in_progress' && hasPermission('can_submit_checklist') && <Btn onClick={() => handleSubmitInstance(inst)} color="#f59e0b">Submit</Btn>}
+                            {inst.status === 'submitted' && hasPermission('can_submit_checklist') && <Btn onClick={() => handleCompleteInstance(inst)} color="#22c55e">Complete</Btn>}
                           </div>
                         </TD>
                       </tr>
@@ -843,19 +1166,27 @@ export default function ChecklistsPage() {
               </div>
               <div style={{ border: '2px solid var(--border)', borderRadius: 'var(--radius)', overflow: 'hidden', boxShadow: `var(--shadow-offset-x) var(--shadow-offset-y) 0px var(--shadow-color)` }}>
                 <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                  <thead><tr><TH c="Template"/><TH c="Level"/><TH c="Direction"/><TH c="Action"/><TH c="Approval"/><TH c="Actions"/></tr></thead>
+                  <thead><tr><TH c="Template"/><TH c="Level"/><TH c="Physical Movement"/><TH c="Stage Progression"/><TH c="Action"/><TH c="Approval"/><TH c="Actions"/></tr></thead>
                   <tbody>
                     {movementRules.map((r, i) => (
                       <tr key={r.id} style={{ background: i % 2 === 0 ? 'var(--card)' : 'var(--background)' }}>
                         <TD mono>{tmplMap[r.checklist_template] ?? `#${r.checklist_template}`}</TD>
                         <TD><span style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', textTransform: 'uppercase' }}>{r.current_level}</span></TD>
-                        <TD mono>{r.movement_direction?.replace(/_/g, ' ')}</TD>
+                        <TD mono>{MOVEMENT_LABELS[r.movement_direction] ?? r.movement_direction?.replace(/_/g, ' ')}</TD>
+                        <TD>
+                          {r.context_progression === 'none' || !r.context_progression
+                            ? <span style={{ color: 'var(--muted-foreground)', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>same stage</span>
+                            : r.context_progression === 'next_sibling'
+                              ? <Pill v="next stage" color="#8b5cf6" />
+                              : <span style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--foreground)' }}>→ {nodeMap[r.target_context_node] ?? `Node #${r.target_context_node}`}</span>
+                          }
+                        </TD>
                         <TD mono>{r.action_at_destination?.replace(/_/g, ' ')}</TD>
                         <TD>{r.requires_approval ? <Pill v="required" color="var(--primary)" /> : <span style={{ color: 'var(--muted-foreground)', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>—</span>}</TD>
                         <TD><div style={{ display: 'flex', gap: 6 }}>{hasPermission('can_edit_checklist') && <Btn onClick={() => setRuleModal({ item: r })} color="var(--foreground)">Edit</Btn>}{hasPermission('can_delete_checklist') && <Btn onClick={() => setDeleteModal({ type: 'rule', id: r.id, name: `Rule #${r.id}` })} color="#dc2626">Delete</Btn>}</div></TD>
                       </tr>
                     ))}
-                    {!movementRules.length && <tr><td colSpan={6} style={{ padding: '40px', textAlign: 'center', fontFamily: 'var(--font-mono)', fontSize: '12px', color: 'var(--muted-foreground)' }}>No movement rules yet</td></tr>}
+                    {!movementRules.length && <tr><td colSpan={7} style={{ padding: '40px', textAlign: 'center', fontFamily: 'var(--font-mono)', fontSize: '12px', color: 'var(--muted-foreground)' }}>No movement rules yet</td></tr>}
                   </tbody>
                 </table>
               </div>
@@ -866,10 +1197,10 @@ export default function ChecklistsPage() {
 
       {formModal && <TemplateForm initial={formModal.item} nodeTypes={nodeTypes} nodes={nodes} workflowTemplates={workflowTemplates} onSave={handleSaveTemplate} onClose={() => setFormModal(null)} loading={saving} />}
       {sectionsModal && <SectionsModal template={sectionsModal} nodes={nodes} onClose={() => setSectionsModal(null)} />}
-      {ruleModal && <MovementRuleForm initial={ruleModal.item} templates={templates} nodes={nodes} permissions={permissions} onSave={handleSaveRule} onClose={() => setRuleModal(null)} loading={saving} />}
+      {ruleModal && <MovementRuleForm initial={ruleModal.item} templates={templates} nodes={nodes} nodeTypes={nodeTypes} permissions={permissions} onSave={handleSaveRule} onClose={() => setRuleModal(null)} loading={saving} />}
       {deleteModal && <DeleteModal title={`Delete "${deleteModal.name}"?`} description="This action cannot be undone." onConfirm={handleDelete} onCancel={() => setDeleteModal(null)} loading={deleting} />}
-      {instanceModal && <InstanceForm templates={templates} contextNodes={contextNodes} towers={towers} floors={floors} zones={zones} units={units} rooms={rooms} onSave={handleCreateInstance} onClose={() => setInstanceModal(false)} loading={saving} />}
-      {resultsModal && <ResultsModal instance={resultsModal} tmplMap={tmplMap} nodeMap={nodeMap} onClose={() => setResultsModal(null)} />}
+      {instanceModal && <InstanceForm templates={templates} contextNodes={contextNodes} stageMappings={stageMappings} towers={towers} floors={floors} zones={zones} units={units} rooms={rooms} movementRules={movementRules} onSave={handleCreateInstance} onClose={() => setInstanceModal(false)} loading={saving} />}
+      {resultsModal && <ResultsModal instance={resultsModal} tmplMap={tmplMap} nodeMap={nodeMap} contextNodes={contextNodes} onClose={() => setResultsModal(null)} />}
     </div>
   )
 }
